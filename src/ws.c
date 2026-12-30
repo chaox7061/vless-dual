@@ -323,6 +323,7 @@ static void ws_s_shutdown(xstream *st)
 void ws_stream_init(xstream *st, ws_conn *w)
 {
     st->fd = w->fd;
+    st->wait_fd = w->fd;
     st->ctx = w;
     st->read = ws_s_read;
     st->pending = ws_s_pending;

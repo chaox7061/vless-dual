@@ -47,28 +47,37 @@ length in both directions.
   URL-safe alphabet, padding optional).
 - Request path must equal `-w` exactly.
 
-## XHTTP transport (stream-one mode)
+## XHTTP transport (packet-up mode, CDN compatible)
 
-Implements Xray-core's XHTTP (`transport/internet/splithttp`) **stream-one**
-mode: one HTTP request carries one proxied connection, full duplex —
+Implements Xray-core's XHTTP (`transport/internet/splithttp`) **packet-up** mode,
+which is the CDN-compatible mode and matches the Xray client's default `auto`
+mode. Uplink and downlink are split into separate requests (plain HTTP/1.1):
 
-- request body = upstream byte stream (`Content-Length` or `Transfer-Encoding: chunked`)
-- response body = downstream byte stream (`Transfer-Encoding: chunked`, flushed per chunk)
+- **Uplink**: `POST /path/<session>/<seq>` — body = one packet (Content-Length or
+  chunked), answered with an immediate `200`. Packets are reordered by `seq`
+  (client seq starts at 0); out-of-order arrivals are buffered.
+- **Downlink**: `GET /path/<session>` — one long-lived chunked response carrying
+  the downstream byte stream (SSE-style, flushed per chunk). Only one GET per
+  session (duplicates → 403).
 
 Request handling follows Xray-core defaults:
 
-- Path must match `-w` as a prefix; anything beyond it is a session id
-  (stream-up/packet-up/stream-down), which is **rejected with 400**.
-  Note Xray clients normalize the path with a trailing slash, so with
-  `-w /ws` the XHTTP client requests `/ws/` while the WS client requests `/ws`.
+- Path prefix must match `-w`; the remainder is `<session>[/<seq>]`.
+  Note Xray clients normalize the configured path with a trailing slash, so
+  with `-w /ws` requests look like `/ws/<session>/<seq>`.
 - `x_padding` is mandatory by default (like Xray): taken from the `Referer`
   query (preferred) or the request URL query, length 100–1000. Violations → 400.
   Disable with `-X off` for clients that do not send padding.
-- Response mirrors Xray: `Access-Control-Allow-Origin`, random `X-Padding`,
-  `X-Accel-Buffering: no`, `Cache-Control: no-store`,
-  `Content-Type: text/event-stream`.
+- Responses mirror Xray: `Access-Control-Allow-Origin`, random `X-Padding`
+  (downlink), `X-Accel-Buffering: no`, `Cache-Control: no-store`,
+  `Content-Type: text/event-stream` (downlink).
 - CORS preflight (`OPTIONS` + `Access-Control-Request-Method`) is answered.
+- Sessions are reaped 30 s after creation if no GET ever binds; packets are
+  capped at 1 MB each and 128 buffered packets per session.
 - Plain HTTP/1.1 only (no HTTP/2 or HTTP/3).
+
+**Not supported** (rejected with 400): stream-one and stream-up — they need
+full-duplex or streaming-upload requests that CDNs do not forward.
 
 Xray client example (outbound):
 
@@ -79,7 +88,7 @@ Xray client example (outbound):
     "users": [{ "id": "12345678-1234-5678-9abc-def012345678" }] }] },
   "streamSettings": {
     "network": "xhttp",
-    "xhttpSettings": { "path": "/ws/", "mode": "stream-one", "host": "example.com" }
+    "xhttpSettings": { "path": "/ws/", "mode": "packet-up", "host": "example.com" }
   }
 }
 ```
@@ -92,9 +101,10 @@ make test     # end-to-end tests (Python 3 client, no dependencies)
 ```
 
 Tests cover both transports: TCP over IPv4 and domain targets, header split
-across frames/chunks, UDP length-prefixed datagrams, ping/pong, early data,
-wrong-UUID rejection, unmasked-frame rejection, path 404, XHTTP padding
-validation, session-mode rejection, CORS preflight, and large-transfer
+across frames/chunks/packets, out-of-order packet reordering, UDP
+length-prefixed datagrams, ping/pong, early data, wrong-UUID rejection,
+unmasked-frame rejection, path 404, XHTTP padding validation, duplicate-GET
+rejection, stream-one/stream-up rejection, CORS preflight, and large-transfer
 integrity checks.
 
 ## Run
@@ -119,7 +129,7 @@ Upstream EOF half-closes the target and drains the downlink before closing.
   port directly to untrusted networks without TLS in front.
 - VLESS `flow = xtls-rprx-vision` (encrypted body addons) is not implemented;
   only plain VLESS bodies. Mux (`0x03`) and Rvs (`0x04`) commands are rejected.
-- XHTTP supports **stream-one only**. stream-up / packet-up / stream-down need
-  session management (GET+POST pairing, sequence numbers) and are rejected.
+- XHTTP supports **packet-up only** (plus the GET downlink). stream-one,
+  stream-up and HTTP/2 / HTTP/3 are not implemented.
 - UDP works for a single connected destination per connection (connected UDP
   socket), matching the VLESS/UDP model.

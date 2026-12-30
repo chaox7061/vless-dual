@@ -329,32 +329,20 @@ def test_large_transfer():
 
 
 # ---------------------------------------------------------------------------
-# XHTTP (stream-one) client helpers
+# XHTTP packet-up client helpers (CDN-compatible mode)
 # ---------------------------------------------------------------------------
 
-XHTTP_PATH = "/ws/"  # Xray normalizes the configured path with a trailing slash
-
-
-def xhttp_send_head(sock, path=XHTTP_PATH, padding=True, chunked=True,
-                    content_length=None, method="POST", extra=None):
-    lines = [
-        f"{method} {path} HTTP/1.1",
-        f"Host: {HOST}:{LISTEN_PORT}",
-        "Content-Type: application/grpc",
-    ]
+def xhttp_head(sock, method, path, padding=True, body_len=None, chunked=False, extra=None):
+    lines = [f"{method} {path} HTTP/1.1", f"Host: {HOST}:{LISTEN_PORT}"]
     if padding:
         lines.append(f"Referer: http://localhost/ws/?x_padding={'X' * 200}")
     if extra:
         lines += extra
     if chunked:
         lines.append("Transfer-Encoding: chunked")
-    elif content_length is not None:
-        lines.append(f"Content-Length: {content_length}")
+    elif body_len is not None:
+        lines.append(f"Content-Length: {body_len}")
     sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-
-
-def xhttp_send_chunk(sock, data):
-    sock.sendall(b"%x\r\n" % len(data) + data + b"\r\n")
 
 
 def xhttp_read_response(sock):
@@ -386,70 +374,105 @@ def xhttp_read_chunk(f):
     return data, "data"
 
 
-def test_xhttp_tcp_chunked():
-    sock = connect()
-    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
-    payload = b"hello-xhttp"
-    xhttp_send_head(sock, chunked=True)
-    # Split the VLESS header across chunks to prove stream reassembly.
-    xhttp_send_chunk(sock, header[:10])
-    xhttp_send_chunk(sock, header[10:])
-    xhttp_send_chunk(sock, payload)
-
-    f, status, headers = xhttp_read_response(sock)
+def packetup_open(session):
+    """Opens the downlink GET and validates the response head."""
+    get_sock = connect()
+    xhttp_head(get_sock, "GET", f"/ws/{session}", padding=True)
+    f, status, headers = xhttp_read_response(get_sock)
     assert status.startswith("HTTP/1.1 200"), status
     assert headers.get("x-accel-buffering") == "no", headers
     assert headers.get("content-type") == "text/event-stream", headers
     assert headers.get("transfer-encoding") == "chunked", headers
-
-    sock.settimeout(5)
-    body = b""
-    while payload not in body:
-        data, state = xhttp_read_chunk(f)
-        assert state == "data", state
-        body += data
-    assert body.startswith(b"\x00\x00"), body[:8]
-
-    sock.sendall(b"0\r\n\r\n")  # end of upstream
-    while True:
-        _, state = xhttp_read_chunk(f)
-        if state != "data":
-            break
-    sock.close()
-    print("ok - xhttp tcp chunked")
+    return get_sock, f
 
 
-def test_xhttp_content_length():
+def packetup_post(seq, body, session, padding=True, chunked=False):
+    """Uploads one packet and expects an immediate 200."""
     sock = connect()
-    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x02, "localhost")
-    payload = b"hello-xhttp-cl"
-    body = header + payload
-    xhttp_send_head(sock, chunked=False, content_length=len(body))
-    sock.sendall(body)
-
-    f, status, _ = xhttp_read_response(sock)
+    if chunked:
+        xhttp_head(sock, "POST", f"/ws/{session}/{seq}", padding=padding, chunked=True)
+        xhttp_send_chunk(sock, body)
+        sock.sendall(b"0\r\n\r\n")
+    else:
+        xhttp_head(sock, "POST", f"/ws/{session}/{seq}", padding=padding, body_len=len(body))
+        sock.sendall(body)
+    _, status, _ = xhttp_read_response(sock)
     assert status.startswith("HTTP/1.1 200"), status
-    sock.settimeout(5)
+    sock.close()
+
+
+def xhttp_send_chunk(sock, data):
+    sock.sendall(b"%x\r\n" % len(data) + data + b"\r\n")
+
+
+def packetup_recv_until(f, sock, marker, timeout=5.0):
+    sock.settimeout(timeout)
     data = b""
-    while payload not in data:
+    while marker not in data:
         chunk, state = xhttp_read_chunk(f)
         assert state == "data", state
         data += chunk
+    return data
+
+
+def test_packetup_tcp():
+    session = "sess-tcp"
+    get_sock, f = packetup_open(session)
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
+    payload = b"hello-packetup"
+    packetup_post(0, header + payload, session)
+    data = packetup_recv_until(f, get_sock, payload)
     assert data.startswith(b"\x00\x00"), data[:8]
-    sock.close()
-    print("ok - xhttp tcp content-length")
+    get_sock.close()
+    print("ok - packet-up tcp")
 
 
-def test_xhttp_udp():
-    sock = connect()
+def test_packetup_split_header():
+    session = "sess-split"
+    get_sock, f = packetup_open(session)
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
+    payload = b"split-across-packets"
+    packetup_post(0, header[:10], session)
+    packetup_post(1, header[10:] + payload, session)
+    data = packetup_recv_until(f, get_sock, payload)
+    assert data.startswith(b"\x00\x00"), data[:8]
+    get_sock.close()
+    print("ok - packet-up header split across packets")
+
+
+def test_packetup_out_of_order():
+    session = "sess-ooo"
+    get_sock, f = packetup_open(session)
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
+    payload = b"out-of-order-delivery"
+    # seq 1 arrives before seq 0; the server must reorder.
+    packetup_post(1, header[10:] + payload, session)
+    packetup_post(0, header[:10], session)
+    data = packetup_recv_until(f, get_sock, payload)
+    assert data.startswith(b"\x00\x00"), data[:8]
+    get_sock.close()
+    print("ok - packet-up out-of-order reordering")
+
+
+def test_packetup_chunked_upload():
+    session = "sess-chunked"
+    get_sock, f = packetup_open(session)
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x02, "localhost")
+    payload = b"chunked-upload-body"
+    packetup_post(0, header + payload, session, chunked=True)
+    data = packetup_recv_until(f, get_sock, payload)
+    assert data.startswith(b"\x00\x00"), data[:8]
+    get_sock.close()
+    print("ok - packet-up chunked request body")
+
+
+def test_packetup_udp():
+    session = "sess-udp"
+    get_sock, f = packetup_open(session)
     header = vless_header(UUID_BYTES, 0x02, UDP_ECHO_PORT, 0x01, HOST)
-    payload = b"ping-xhttp-udp"
-    xhttp_send_head(sock, chunked=True)
-    xhttp_send_chunk(sock, header + struct.pack(">H", len(payload)) + payload)
-
-    f, status, _ = xhttp_read_response(sock)
-    assert status.startswith("HTTP/1.1 200"), status
-    sock.settimeout(5)
+    payload = b"ping-packetup-udp"
+    packetup_post(0, header + struct.pack(">H", len(payload)) + payload, session)
+    get_sock.settimeout(5)
     data = b""
     while len(data) < 2 + 2 + len(payload):
         chunk, state = xhttp_read_chunk(f)
@@ -459,62 +482,19 @@ def test_xhttp_udp():
     out = data[2:]
     assert out[:2] == struct.pack(">H", len(payload)), out[:8]
     assert out[2:2 + len(payload)] == payload, out
-    sock.close()
-    print("ok - xhttp udp")
+    get_sock.close()
+    print("ok - packet-up udp")
 
 
-def test_xhttp_padding_missing():
-    sock = connect()
-    xhttp_send_head(sock, padding=False, chunked=True)
-    _, status, _ = xhttp_read_response(sock)
-    assert "400" in status, status
-    sock.close()
-    print("ok - xhttp missing padding rejected")
-
-
-def test_xhttp_wrong_path():
-    sock = connect()
-    xhttp_send_head(sock, path="/other", padding=True, chunked=True)
-    _, status, _ = xhttp_read_response(sock)
-    assert "404" in status, status
-    sock.close()
-    print("ok - xhttp wrong path returns 404")
-
-
-def test_xhttp_session_rejected():
-    sock = connect()
-    xhttp_send_head(sock, path="/ws/abc123", padding=True, chunked=True)
-    _, status, _ = xhttp_read_response(sock)
-    assert "400" in status, status
-    sock.close()
-    print("ok - xhttp session modes rejected")
-
-
-def test_xhttp_preflight():
-    sock = connect()
-    xhttp_send_head(sock, method="OPTIONS", padding=False, chunked=False,
-                    extra=["Access-Control-Request-Method: POST",
-                           "Access-Control-Request-Headers: X-Test"])
-    _, status, headers = xhttp_read_response(sock)
-    assert status.startswith("HTTP/1.1 200"), status
-    assert headers.get("access-control-allow-methods") == "POST", headers
-    assert headers.get("access-control-allow-headers") == "X-Test", headers
-    sock.close()
-    print("ok - xhttp cors preflight")
-
-
-def test_xhttp_large_transfer():
-    sock = connect()
+def test_packetup_large_transfer():
+    session = "sess-large"
+    get_sock, f = packetup_open(session)
     header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
     payload = os.urandom(32 * 1024)
-    xhttp_send_head(sock, chunked=True)
-    xhttp_send_chunk(sock, header)
-    for i in range(0, len(payload), 4096):
-        xhttp_send_chunk(sock, payload[i:i + 4096])
-
-    f, status, _ = xhttp_read_response(sock)
-    assert status.startswith("HTTP/1.1 200"), status
-    sock.settimeout(15)
+    packetup_post(0, header, session)
+    for i in range(8):
+        packetup_post(1 + i, payload[i * 4096:(i + 1) * 4096], session)
+    get_sock.settimeout(15)
     data = b""
     while len(data) < 2 + len(payload):
         chunk, state = xhttp_read_chunk(f)
@@ -522,9 +502,72 @@ def test_xhttp_large_transfer():
         data += chunk
     assert data[:2] == b"\x00\x00"
     assert data[2:] == payload, f"payload mismatch: got {len(data) - 2} bytes"
-    sock.sendall(b"0\r\n\r\n")
+    get_sock.close()
+    print("ok - packet-up 32KB multi-packet transfer integrity")
+
+
+def test_packetup_padding_missing():
+    sock = connect()
+    xhttp_head(sock, "POST", "/ws/sess-nopad/0", padding=False, body_len=4)
+    sock.sendall(b"test")
+    _, status, _ = xhttp_read_response(sock)
+    assert "400" in status, status
     sock.close()
-    print("ok - xhttp 32KB chunked transfer integrity")
+    print("ok - packet-up missing padding rejected")
+
+
+def test_packetup_duplicate_get():
+    get_sock, _ = packetup_open("sess-dup")
+    sock2 = connect()
+    xhttp_head(sock2, "GET", "/ws/sess-dup", padding=True)
+    _, status, _ = xhttp_read_response(sock2)
+    assert "403" in status, status
+    get_sock.close()
+    sock2.close()
+    print("ok - packet-up duplicate GET rejected")
+
+
+def test_xhttp_streamone_rejected():
+    sock = connect()
+    xhttp_head(sock, "POST", "/ws/", padding=True, body_len=4)
+    sock.sendall(b"test")
+    _, status, _ = xhttp_read_response(sock)
+    assert "400" in status, status
+    sock.close()
+    print("ok - xhttp stream-one rejected")
+
+
+def test_xhttp_streamup_rejected():
+    sock = connect()
+    xhttp_head(sock, "POST", "/ws/sess-up", padding=True, body_len=4)
+    sock.sendall(b"test")
+    _, status, _ = xhttp_read_response(sock)
+    assert "400" in status, status
+    sock.close()
+    print("ok - xhttp stream-up rejected")
+
+
+def test_xhttp_wrong_path():
+    sock = connect()
+    xhttp_head(sock, "POST", "/other", padding=True, body_len=4)
+    sock.sendall(b"test")
+    _, status, _ = xhttp_read_response(sock)
+    assert "404" in status, status
+    sock.close()
+    print("ok - xhttp wrong path returns 404")
+
+
+def test_xhttp_preflight():
+    sock = connect()
+    xhttp_head(sock, "OPTIONS", "/ws/", padding=False,
+               extra=["Access-Control-Request-Method: POST",
+                      "Access-Control-Request-Headers: X-Test"])
+    _, status, headers = xhttp_read_response(sock)
+    assert status.startswith("HTTP/1.1 200"), status
+    assert headers.get("access-control-allow-methods") == "POST", headers
+    assert headers.get("access-control-allow-headers") == "X-Test", headers
+    sock.close()
+    print("ok - xhttp cors preflight")
 
 
 def main():
@@ -556,14 +599,18 @@ def main():
         test_unmasked_frame_rejected()
         test_wrong_path_404()
         test_large_transfer()
-        test_xhttp_tcp_chunked()
-        test_xhttp_content_length()
-        test_xhttp_udp()
-        test_xhttp_padding_missing()
+        test_packetup_tcp()
+        test_packetup_split_header()
+        test_packetup_out_of_order()
+        test_packetup_chunked_upload()
+        test_packetup_udp()
+        test_packetup_large_transfer()
+        test_packetup_padding_missing()
+        test_packetup_duplicate_get()
+        test_xhttp_streamone_rejected()
+        test_xhttp_streamup_rejected()
         test_xhttp_wrong_path()
-        test_xhttp_session_rejected()
         test_xhttp_preflight()
-        test_xhttp_large_transfer()
         print("\nAll tests passed.")
     finally:
         proc.terminate()

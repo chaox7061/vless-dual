@@ -10,6 +10,9 @@
 typedef struct xstream xstream;
 struct xstream {
     int fd;
+    /* Descriptor to wait on for upstream readability (client socket, or the
+     * session wakeup pipe for packet-up sessions). */
+    int wait_fd;
     void *ctx;
     ssize_t (*read)(xstream *st, void *buf, size_t len);
     int (*pending)(xstream *st);
