@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""End-to-end tests for vless-ws-server.
+
+Acts as a VLESS-over-WebSocket client (same wire format as Xray-core /
+sing-box clients) and checks TCP, UDP, handshake errors and frame handling.
+"""
+
+import base64
+import hashlib
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HOST = "127.0.0.1"
+LISTEN_PORT = 18080
+TCP_ECHO_PORT = 19091
+UDP_ECHO_PORT = 19092
+WS_PATH = "/ws"
+UUID_STR = "12345678-1234-5678-9abc-def012345678"
+UUID_BYTES = bytes.fromhex(UUID_STR.replace("-", ""))
+WRONG_UUID = bytes.fromhex("00000000000000000000000000000000")
+
+SERVER_BIN = os.path.join(os.path.dirname(__file__), "..", "vless-ws-server")
+
+
+# ---------------------------------------------------------------------------
+# Echo destinations
+# ---------------------------------------------------------------------------
+
+def tcp_echo_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, TCP_ECHO_PORT))
+    srv.listen(16)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=lambda c: echo_loop(c), args=(conn,), daemon=True).start()
+
+    def echo_loop(conn):
+        with conn:
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    return
+                conn.sendall(data)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def udp_echo_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind((HOST, UDP_ECHO_PORT))
+
+    def loop():
+        while True:
+            try:
+                data, addr = srv.recvfrom(65535)
+                srv.sendto(data, addr)
+            except OSError:
+                return
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# WebSocket client helpers
+# ---------------------------------------------------------------------------
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        buf += chunk
+    return buf
+
+
+def ws_handshake(sock, path=WS_PATH, early=None):
+    key = base64.b64encode(os.urandom(16)).decode()
+    request = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {HOST}:{LISTEN_PORT}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+    )
+    if early is not None:
+        request += f"Sec-WebSocket-Protocol: {base64.b64encode(early).decode()}\r\n"
+    request += "\r\n"
+    sock.sendall(request.encode())
+
+    response = b""
+    while b"\r\n\r\n" not in response:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("closed during handshake")
+        response += chunk
+    head, rest = response.split(b"\r\n\r\n", 1)
+    if rest:
+        raise AssertionError(f"unexpected bytes after handshake: {rest!r}")
+
+    lines = head.decode().split("\r\n")
+    status = lines[0]
+    headers = {}
+    for line in lines[1:]:
+        name, value = line.split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+
+    expected_accept = base64.b64encode(
+        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+    ).decode()
+    return status, headers, expected_accept
+
+
+def ws_send_frame(sock, payload, opcode=0x2, masked=True, fin=True):
+    b0 = (0x80 if fin else 0) | opcode
+    mask_bit = 0x80 if masked else 0
+    n = len(payload)
+    if n < 126:
+        header = bytes([b0, mask_bit | n])
+    elif n <= 0xFFFF:
+        header = bytes([b0, mask_bit | 126]) + struct.pack(">H", n)
+    else:
+        header = bytes([b0, mask_bit | 127]) + struct.pack(">Q", n)
+    if masked:
+        mask = os.urandom(4)
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        header += mask
+    sock.sendall(header + payload)
+
+
+def ws_recv_frame(sock):
+    b0, b1 = recv_exact(sock, 2)
+    opcode = b0 & 0x0F
+    n = b1 & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", recv_exact(sock, 2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", recv_exact(sock, 8))[0]
+    if b1 & 0x80:
+        mask = recv_exact(sock, 4)
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(recv_exact(sock, n)))
+    else:
+        payload = recv_exact(sock, n)
+    return opcode, payload
+
+
+def ws_recv_stream(sock, timeout=5.0):
+    """Collect a full response: VLESS response header + payload, until close/timeout."""
+    sock.settimeout(timeout)
+    data = b""
+    try:
+        while True:
+            opcode, payload = ws_recv_frame(sock)
+            if opcode == 0x8:
+                break
+            if opcode in (0x0, 0x1, 0x2):
+                data += payload
+    except (socket.timeout, ConnectionError):
+        pass
+    return data
+
+
+# ---------------------------------------------------------------------------
+# VLESS header builder (wire format from Xray-core proxy/vless/encoding)
+# ---------------------------------------------------------------------------
+
+def vless_header(uuid, command, port, addr_type, addr):
+    h = bytes([0]) + uuid + bytes([0]) + bytes([command]) + struct.pack(">H", port) + bytes([addr_type])
+    if addr_type == 0x01:
+        h += socket.inet_aton(addr)
+    elif addr_type == 0x02:
+        h += bytes([len(addr)]) + addr.encode()
+    elif addr_type == 0x03:
+        h += socket.inet_pton(socket.AF_INET6, addr)
+    return h
+
+
+def connect():
+    sock = socket.create_connection((HOST, LISTEN_PORT), timeout=5)
+    return sock
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+def test_tcp_ipv4_split_frames():
+    sock = connect()
+    status, headers, expected_accept = ws_handshake(sock)
+    assert status == "HTTP/1.1 101 Switching Protocols", status
+    assert headers["sec-websocket-accept"] == expected_accept
+
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
+    # Split the header across two frames to prove stream reassembly.
+    ws_send_frame(sock, header[:10])
+    ws_send_frame(sock, header[10:])
+    ws_send_frame(sock, b"hello-vless-tcp")
+
+    data = ws_recv_stream(sock)
+    assert data.startswith(b"\x00\x00"), f"bad VLESS response header: {data[:8]!r}"
+    assert b"hello-vless-tcp" in data, data
+    sock.close()
+    print("ok - tcp ipv4, header split across frames")
+
+
+def test_tcp_domain():
+    sock = connect()
+    ws_handshake(sock)
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x02, "localhost")
+    ws_send_frame(sock, header + b"ping-domain")
+    data = ws_recv_stream(sock)
+    assert data.startswith(b"\x00\x00")
+    assert b"ping-domain" in data, data
+    sock.close()
+    print("ok - tcp domain")
+
+
+def test_udp():
+    sock = connect()
+    ws_handshake(sock)
+    header = vless_header(UUID_BYTES, 0x02, UDP_ECHO_PORT, 0x01, HOST)
+    payload = b"ping-udp"
+    ws_send_frame(sock, header + struct.pack(">H", len(payload)) + payload)
+    data = ws_recv_stream(sock)
+    assert data.startswith(b"\x00\x00"), data[:8]
+    body = data[2:]
+    assert body[:2] == struct.pack(">H", len(payload)), body[:8]
+    assert body[2:2 + len(payload)] == payload, body
+    sock.close()
+    print("ok - udp length-prefixed datagrams")
+
+
+def test_ping_pong():
+    sock = connect()
+    ws_handshake(sock)
+    ws_send_frame(sock, b"hb", opcode=0x9)
+    opcode, payload = ws_recv_frame(sock)
+    assert opcode == 0xA and payload == b"hb", (opcode, payload)
+    sock.close()
+    print("ok - ping/pong")
+
+
+def test_early_data():
+    sock = connect()
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
+    status, _, _ = ws_handshake(sock, early=header + b"early-bird")
+    assert status == "HTTP/1.1 101 Switching Protocols", status
+    data = ws_recv_stream(sock)
+    assert data.startswith(b"\x00\x00"), data[:8]
+    assert b"early-bird" in data, data
+    sock.close()
+    print("ok - early data in Sec-WebSocket-Protocol")
+
+
+def test_wrong_uuid_rejected():
+    sock = connect()
+    ws_handshake(sock)
+    header = vless_header(WRONG_UUID, 0x01, TCP_ECHO_PORT, 0x01, HOST)
+    ws_send_frame(sock, header)
+    sock.settimeout(5)
+    try:
+        opcode, _ = ws_recv_frame(sock)
+        assert opcode == 0x8, f"expected close frame, got opcode {opcode}"
+    except ConnectionError:
+        pass
+    sock.close()
+    print("ok - wrong uuid rejected")
+
+
+def test_unmasked_frame_rejected():
+    sock = connect()
+    ws_handshake(sock)
+    ws_send_frame(sock, b"x", masked=False)
+    sock.settimeout(5)
+    try:
+        opcode, _ = ws_recv_frame(sock)
+        assert opcode == 0x8, f"expected close frame, got opcode {opcode}"
+    except ConnectionError:
+        pass
+    sock.close()
+    print("ok - unmasked client frame rejected")
+
+
+def test_wrong_path_404():
+    sock = connect()
+    status, _, _ = ws_handshake(sock, path="/other")
+    assert "404" in status, status
+    sock.close()
+    print("ok - wrong path returns 404")
+
+
+def test_large_transfer():
+    sock = connect()
+    ws_handshake(sock)
+    header = vless_header(UUID_BYTES, 0x01, TCP_ECHO_PORT, 0x01, HOST)
+    payload = os.urandom(200 * 1024)
+    ws_send_frame(sock, header + payload)  # single frame with 64-bit length
+    sock.settimeout(15)
+    data = b""
+    while len(data) < 2 + len(payload):
+        opcode, chunk = ws_recv_frame(sock)
+        if opcode == 0x8:
+            break
+        if opcode in (0x0, 0x1, 0x2):
+            data += chunk
+    assert data[:2] == b"\x00\x00"
+    assert data[2:] == payload, f"payload mismatch: got {len(data) - 2} bytes"
+    sock.close()
+    print("ok - 200KB single-frame transfer integrity")
+
+
+def main():
+    tcp_echo_server()
+    udp_echo_server()
+
+    proc = subprocess.Popen(
+        [SERVER_BIN, "-l", f"{HOST}:{LISTEN_PORT}", "-u", UUID_STR, "-w", WS_PATH],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(50):
+            try:
+                probe = socket.create_connection((HOST, LISTEN_PORT), timeout=0.2)
+                probe.close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("server did not start")
+
+        test_tcp_ipv4_split_frames()
+        test_tcp_domain()
+        test_udp()
+        test_ping_pong()
+        test_early_data()
+        test_wrong_uuid_rejected()
+        test_unmasked_frame_rejected()
+        test_wrong_path_404()
+        test_large_transfer()
+        print("\nAll tests passed.")
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+if __name__ == "__main__":
+    main()
