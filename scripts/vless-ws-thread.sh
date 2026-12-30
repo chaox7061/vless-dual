@@ -46,7 +46,7 @@ chmod 600 "$CONF"
 cat > /usr/local/bin/vless-ws-thread-run <<'EOF'
 #!/bin/sh
 . /etc/vless-ws-thread.conf
-exec /usr/local/bin/vless-ws-thread -l 0.0.0.0:$PORT -u $UUID -w $WSPATH
+exec /usr/local/bin/vless-ws-thread -l 0.0.0.0:$PORT -u $UUID -w $WSPATH -m both
 EOF
 chmod +x /usr/local/bin/vless-ws-thread-run
 
@@ -86,7 +86,7 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
   "http://127.0.0.1:$PORT$WSPATH" || echo 000)
 echo "local ws handshake: $CODE"
 
-LINK="vless://$UUID@$DOMAIN:443?encryption=none&security=tls&sni=$DOMAIN&fp=chrome&alpn=http%2F1.1&type=ws&host=$DOMAIN&path=$(printf %s "$WSPATH" | sed 's|/|%2F|')#CF-WS-thread"
+LINK="vless://$UUID@$DOMAIN:443?encryption=none&security=tls&sni=$DOMAIN&fp=chrome&alpn=h2&type=xhttp&mode=packet-up&host=$DOMAIN&path=$(printf %s "$WSPATH" | sed 's|/|%2F|')#CF-XHTTP-thread"
 printf 'domain: %s\nport: %s\nuuid: %s\npath: %s\nlink: %s\n' "$DOMAIN" "$PORT" "$UUID" "$WSPATH" "$LINK" > "$INFO"
 echo "$LINK"
 echo "saved: $INFO"
