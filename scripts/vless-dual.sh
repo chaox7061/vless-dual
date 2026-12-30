@@ -1,22 +1,22 @@
 #!/bin/sh
-# vless-ws-thread one-click install: sh vless-ws-thread.sh <domain> <port>
-# uninstall: sh vless-ws-thread.sh uninstall
+# vless-dual one-click install: sh vless-dual.sh <domain> <port>
+# uninstall: sh vless-dual.sh uninstall
 set -e
-BASE_URL=https://raw.githubusercontent.com/chaox7061/vless-ws-thread/main/bin
-BIN=/usr/local/bin/vless-ws-thread
-CONF=/etc/vless-ws-thread.conf
+BASE_URL=https://raw.githubusercontent.com/chaox7061/vless-dual/main/bin
+BIN=/usr/local/bin/vless-dual
+CONF=/etc/vless-dual.conf
 INFO=/root/vless_ws_thread_node.txt
 
 if [ "$1" = uninstall ]; then
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now vless-ws-thread 2>/dev/null || true
-    rm -f /etc/systemd/system/vless-ws-thread.service
+    systemctl disable --now vless-dual 2>/dev/null || true
+    rm -f /etc/systemd/system/vless-dual.service
     systemctl daemon-reload 2>/dev/null || true
   fi
   if command -v rc-service >/dev/null 2>&1; then
-    rc-service vless-ws-thread stop 2>/dev/null || true
-    rc-update del vless-ws-thread 2>/dev/null || true
-    rm -f /etc/init.d/vless-ws-thread
+    rc-service vless-dual stop 2>/dev/null || true
+    rc-update del vless-dual 2>/dev/null || true
+    rm -f /etc/init.d/vless-dual
   fi
   rm -f "$BIN" "$CONF" "$INFO"
   echo "uninstalled"
@@ -35,7 +35,7 @@ esac
 UUID=$(cat /proc/sys/kernel/random/uuid)
 WSPATH=/$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 
-curl -fsSL "$BASE_URL/vless-ws-thread-$ARCH" -o "$BIN.tmp"
+curl -fsSL "$BASE_URL/vless-dual-$ARCH" -o "$BIN.tmp"
 chmod +x "$BIN.tmp"
 mv "$BIN.tmp" "$BIN"
 
@@ -43,38 +43,38 @@ mv "$BIN.tmp" "$BIN"
 printf 'PORT=%s\nUUID=%s\nWSPATH=%s\n' "$PORT" "$UUID" "$WSPATH" > "$CONF"
 chmod 600 "$CONF"
 
-cat > /usr/local/bin/vless-ws-thread-run <<'EOF'
+cat > /usr/local/bin/vless-dual-run <<'EOF'
 #!/bin/sh
-. /etc/vless-ws-thread.conf
-exec /usr/local/bin/vless-ws-thread -l 0.0.0.0:$PORT -u $UUID -w $WSPATH -m both
+. /etc/vless-dual.conf
+exec /usr/local/bin/vless-dual -l 0.0.0.0:$PORT -u $UUID -w $WSPATH -m both
 EOF
-chmod +x /usr/local/bin/vless-ws-thread-run
+chmod +x /usr/local/bin/vless-dual-run
 
 if command -v systemctl >/dev/null 2>&1; then
-  cat > /etc/systemd/system/vless-ws-thread.service <<EOF
+  cat > /etc/systemd/system/vless-dual.service <<EOF
 [Unit]
-Description=vless-ws-thread
+Description=vless-dual
 After=network.target
 [Service]
-ExecStart=/usr/local/bin/vless-ws-thread-run
+ExecStart=/usr/local/bin/vless-dual-run
 Restart=always
 RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now vless-ws-thread
+  systemctl enable --now vless-dual
 elif command -v rc-service >/dev/null 2>&1; then
-  cat > /etc/init.d/vless-ws-thread <<'EOF'
+  cat > /etc/init.d/vless-dual <<'EOF'
 #!/sbin/openrc-run
-command=/usr/local/bin/vless-ws-thread-run
+command=/usr/local/bin/vless-dual-run
 command_background=true
-pidfile=/run/vless-ws-thread.pid
+pidfile=/run/vless-dual.pid
 depend() { need net; }
 EOF
-  chmod +x /etc/init.d/vless-ws-thread
-  rc-update add vless-ws-thread default
-  rc-service vless-ws-thread restart
+  chmod +x /etc/init.d/vless-dual
+  rc-update add vless-dual default
+  rc-service vless-dual restart
 else
   echo "no systemd/openrc found"; exit 1
 fi
