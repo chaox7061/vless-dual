@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "ws.h"
+#include "stream.h"
 
 /* Wire values, from Xray-core common/protocol/headers.go and payload.go. */
 #define VLESS_VERSION 0x00
@@ -25,13 +25,13 @@ typedef struct {
     uint8_t uuid[16];
 } vless_request;
 
-/* Parses a VLESS request header from the WebSocket stream.
+/* Parses a VLESS request header from the transport stream.
  * uuids/nuuids is the set of accepted user IDs. Returns 0 on success, -1 on error. */
-int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
+int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
                        vless_request *out, char *err, size_t errlen);
 
-/* Builds the 2-byte response header (version + zero addons length). */
-void vless_write_response(ws_conn *ws);
+/* Writes the 2-byte response header (version + zero addons length). */
+void vless_write_response(xstream *st);
 
 /* Parses a canonical UUID string (8-4-4-4-12 hex) into 16 bytes. Returns 0 on success. */
 int vless_uuid_parse(const char *str, uint8_t out[16]);
