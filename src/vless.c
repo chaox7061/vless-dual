@@ -40,16 +40,16 @@ int vless_uuid_parse(const char *str, uint8_t out[16])
     return byte == 16 ? 0 : -1;
 }
 
-static int read_byte(ws_conn *ws, uint8_t *out)
+static int read_byte(xstream *st, uint8_t *out)
 {
-    return ws_read_full(ws, out, 1);
+    return xstream_read_full(st, out, 1);
 }
 
-int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
+int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
                        vless_request *out, char *err, size_t errlen)
 {
     uint8_t version;
-    if (read_byte(ws, &version) < 0) {
+    if (read_byte(st, &version) < 0) {
         snprintf(err, errlen, "read version failed");
         return -1;
     }
@@ -58,7 +58,7 @@ int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
         return -1;
     }
 
-    if (ws_read_full(ws, out->uuid, 16) < 0) {
+    if (xstream_read_full(st, out->uuid, 16) < 0) {
         snprintf(err, errlen, "read UUID failed");
         return -1;
     }
@@ -84,19 +84,19 @@ int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
     /* Header addons: 1-byte length followed by that many bytes (protobuf).
      * Only the plain (length 0) form has an unencrypted body; skip whatever is present. */
     uint8_t addons_len;
-    if (read_byte(ws, &addons_len) < 0) {
+    if (read_byte(st, &addons_len) < 0) {
         snprintf(err, errlen, "read addons length failed");
         return -1;
     }
     if (addons_len > 0) {
         unsigned char scratch[256];
-        if (ws_read_full(ws, scratch, addons_len) < 0) {
+        if (xstream_read_full(st, scratch, addons_len) < 0) {
             snprintf(err, errlen, "read addons failed");
             return -1;
         }
     }
 
-    if (read_byte(ws, &out->command) < 0) {
+    if (read_byte(st, &out->command) < 0) {
         snprintf(err, errlen, "read command failed");
         return -1;
     }
@@ -106,13 +106,13 @@ int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
     }
 
     unsigned char port_bytes[2];
-    if (ws_read_full(ws, port_bytes, 2) < 0) {
+    if (xstream_read_full(st, port_bytes, 2) < 0) {
         snprintf(err, errlen, "read port failed");
         return -1;
     }
     out->port = (uint16_t)((port_bytes[0] << 8) | port_bytes[1]);
 
-    if (read_byte(ws, &out->addr_type) < 0) {
+    if (read_byte(st, &out->addr_type) < 0) {
         snprintf(err, errlen, "read address type failed");
         return -1;
     }
@@ -120,7 +120,7 @@ int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
     switch (out->addr_type) {
     case VLESS_ATYPE_IPV4: {
         unsigned char addr[4];
-        if (ws_read_full(ws, addr, 4) < 0) {
+        if (xstream_read_full(st, addr, 4) < 0) {
             snprintf(err, errlen, "read IPv4 address failed");
             return -1;
         }
@@ -132,11 +132,11 @@ int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
     }
     case VLESS_ATYPE_DOMAIN: {
         uint8_t dlen;
-        if (read_byte(ws, &dlen) < 0 || dlen == 0) {
+        if (read_byte(st, &dlen) < 0 || dlen == 0) {
             snprintf(err, errlen, "read domain length failed");
             return -1;
         }
-        if (ws_read_full(ws, out->address, dlen) < 0) {
+        if (xstream_read_full(st, out->address, dlen) < 0) {
             snprintf(err, errlen, "read domain failed");
             return -1;
         }
@@ -145,7 +145,7 @@ int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
     }
     case VLESS_ATYPE_IPV6: {
         unsigned char addr[16];
-        if (ws_read_full(ws, addr, 16) < 0) {
+        if (xstream_read_full(st, addr, 16) < 0) {
             snprintf(err, errlen, "read IPv6 address failed");
             return -1;
         }
@@ -163,8 +163,8 @@ int vless_read_request(ws_conn *ws, const uint8_t *uuids, size_t nuuids,
     return 0;
 }
 
-void vless_write_response(ws_conn *ws)
+void vless_write_response(xstream *st)
 {
     const uint8_t header[2] = {VLESS_VERSION, 0};
-    ws_write_frame(ws, header, sizeof(header));
+    xstream_write(st, header, sizeof(header));
 }

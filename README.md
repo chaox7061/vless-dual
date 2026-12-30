@@ -1,23 +1,25 @@
 # vless-ws-server
 
-Pure C11 VLESS-over-WebSocket server (plaintext origin), written from the
-wire-format definitions in Xray-core and sing-box.
+Pure C11 VLESS server over **WebSocket** and **XHTTP** (plaintext origin),
+implemented from the wire-format definitions in Xray-core.
 
-Designed deployment: **CDN (TLS to client) → origin (plain HTTP + WebSocket +
-VLESS, this server)**. TLS is terminated at the CDN; the origin leg is plaintext
-("CDN 明文回源").
+Designed deployment: **CDN (TLS to client) → origin (plain HTTP + VLESS, this
+server)**. TLS is terminated at the CDN; the origin leg is plaintext
+("CDN 明文回源"). Both transports are auto-detected on the same port.
 
 ## Protocol references (read from source)
 
-- Xray-core `proxy/vless/encoding/encoding.go` — request/response header codec
+- Xray-core `proxy/vless/encoding/encoding.go` — VLESS request/response header codec
 - Xray-core `proxy/vless/encoding/addons.go` — header addons (length-prefixed protobuf)
 - Xray-core `common/protocol/headers.go` — command values (TCP=0x01, UDP=0x02, Mux=0x03, Rvs=0x04)
 - Xray-core `common/protocol/payload.go` — address types (IPv4=0x01, Domain=0x02, IPv6=0x03)
 - Xray-core `common/protocol/address.go` — port-first address serialization
-- sing-box `protocol/vless/inbound.go` — delegates to the same v2ray transport stack
+- Xray-core `transport/internet/splithttp/hub.go` — XHTTP server request handling
+- Xray-core `transport/internet/splithttp/config.go` — paths, meta placement, padding
+- Xray-core `transport/internet/splithttp/dialer.go` / `client.go` — client modes
 - RFC 6455 — WebSocket framing / opening handshake
 
-### VLESS request header (after WebSocket unwrap)
+### VLESS request header (after transport unwrap)
 
 | Offset | Size | Field |
 |--------|------|-------|
@@ -34,7 +36,7 @@ Response header (server → client): `0x00 0x00` (version + zero addons length),
 then raw stream. For UDP, each datagram is prefixed with a 2-byte big-endian
 length in both directions.
 
-### WebSocket layer
+## WebSocket transport
 
 - Server-side RFC 6455 upgrade; `Sec-WebSocket-Accept = base64(SHA1(key + GUID))`.
 - Client frames must be masked (enforced); server frames are unmasked.
@@ -43,7 +45,44 @@ length in both directions.
 - Ping → pong, close handshake, protocol errors → close 1002.
 - Early data may be carried in `Sec-WebSocket-Protocol` (base64, standard or
   URL-safe alphabet, padding optional).
-- Configurable URL path; mismatch → HTTP 404.
+- Request path must equal `-w` exactly.
+
+## XHTTP transport (stream-one mode)
+
+Implements Xray-core's XHTTP (`transport/internet/splithttp`) **stream-one**
+mode: one HTTP request carries one proxied connection, full duplex —
+
+- request body = upstream byte stream (`Content-Length` or `Transfer-Encoding: chunked`)
+- response body = downstream byte stream (`Transfer-Encoding: chunked`, flushed per chunk)
+
+Request handling follows Xray-core defaults:
+
+- Path must match `-w` as a prefix; anything beyond it is a session id
+  (stream-up/packet-up/stream-down), which is **rejected with 400**.
+  Note Xray clients normalize the path with a trailing slash, so with
+  `-w /ws` the XHTTP client requests `/ws/` while the WS client requests `/ws`.
+- `x_padding` is mandatory by default (like Xray): taken from the `Referer`
+  query (preferred) or the request URL query, length 100–1000. Violations → 400.
+  Disable with `-X off` for clients that do not send padding.
+- Response mirrors Xray: `Access-Control-Allow-Origin`, random `X-Padding`,
+  `X-Accel-Buffering: no`, `Cache-Control: no-store`,
+  `Content-Type: text/event-stream`.
+- CORS preflight (`OPTIONS` + `Access-Control-Request-Method`) is answered.
+- Plain HTTP/1.1 only (no HTTP/2 or HTTP/3).
+
+Xray client example (outbound):
+
+```json
+{
+  "protocol": "vless",
+  "settings": { "vnext": [{ "address": "example.com", "port": 443,
+    "users": [{ "id": "12345678-1234-5678-9abc-def012345678" }] }] },
+  "streamSettings": {
+    "network": "xhttp",
+    "xhttpSettings": { "path": "/ws/", "mode": "stream-one", "host": "example.com" }
+  }
+}
+```
 
 ## Build & test
 
@@ -52,9 +91,11 @@ make          # gcc -O2 -Wall -Wextra -std=c11, pthread
 make test     # end-to-end tests (Python 3 client, no dependencies)
 ```
 
-Tests cover: TCP over IPv4 and domain targets, header split across frames,
-UDP length-prefixed datagrams, ping/pong, early data, wrong-UUID rejection,
-unmasked-frame rejection, path 404, and a 200 KB single-frame integrity check.
+Tests cover both transports: TCP over IPv4 and domain targets, header split
+across frames/chunks, UDP length-prefixed datagrams, ping/pong, early data,
+wrong-UUID rejection, unmasked-frame rejection, path 404, XHTTP padding
+validation, session-mode rejection, CORS preflight, and large-transfer
+integrity checks.
 
 ## Run
 
@@ -63,11 +104,14 @@ unmasked-frame rejection, path 404, and a 200 KB single-frame integrity check.
 ```
 
 - `-l host:port` listen address (repeat `-u` for multiple UUIDs)
-- `-w /path` WebSocket path (default `/ws`)
+- `-w /path` URL path for both transports (default `/ws`)
+- `-m ws|xhttp|both` enabled transports (default `both`, auto-detected per request)
+- `-X on|off` XHTTP x_padding validation (default `on`)
 - `-t seconds` idle timeout (default 300)
 
 Thread-per-connection, `select()`-based relay, no external dependencies beyond
-libc/pthread. SHA-1 and Base64 are implemented in-tree.
+libc/pthread. SHA-1, Base64 and HTTP parsing are implemented in-tree.
+Upstream EOF half-closes the target and drains the downlink before closing.
 
 ## Limitations
 
@@ -75,5 +119,7 @@ libc/pthread. SHA-1 and Base64 are implemented in-tree.
   port directly to untrusted networks without TLS in front.
 - VLESS `flow = xtls-rprx-vision` (encrypted body addons) is not implemented;
   only plain VLESS bodies. Mux (`0x03`) and Rvs (`0x04`) commands are rejected.
+- XHTTP supports **stream-one only**. stream-up / packet-up / stream-down need
+  session management (GET+POST pairing, sequence numbers) and are rejected.
 - UDP works for a single connected destination per connection (connected UDP
   socket), matching the VLESS/UDP model.
