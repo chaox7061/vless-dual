@@ -2,7 +2,7 @@
 # vless-ws-thread one-click install: sh vless-ws-thread.sh <domain> <port>
 # uninstall: sh vless-ws-thread.sh uninstall
 set -e
-BASE_URL=https://raw.githubusercontent.com/chaox7061/vless-ws-thread/main/bin
+BASE_URL=https://raw.githubusercontent.com/chaox7061/vless-ws-thread/optimized/bin
 BIN=/usr/local/bin/vless-ws-thread
 CONF=/etc/vless-ws-thread.conf
 INFO=/root/vless_ws_thread_node.txt
