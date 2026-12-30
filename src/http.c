@@ -1,34 +1,43 @@
 #include "http.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-
 #include <sys/socket.h>
 
 void http_reader_init(http_reader *r, int fd)
 {
     r->fd = fd;
-    r->raw_len = 0;
+    r->pos = r->len = 0;
+}
+
+static ssize_t recv_eintr(int fd, void *buf, size_t len)
+{
+    ssize_t n;
+    do {
+        n = recv(fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return n;
 }
 
 ssize_t http_read_some(http_reader *r, void *buf, size_t len)
 {
-    if (r->raw_len > 0) {
-        size_t n = r->raw_len < len ? r->raw_len : len;
-        memcpy(buf, r->raw, n);
-        memmove(r->raw, r->raw + n, r->raw_len - n);
-        r->raw_len -= n;
-        return (ssize_t)n;
+    if (r->pos == r->len) {
+        if (len >= sizeof(r->raw))
+            return recv_eintr(r->fd, buf, len); /* large read: skip the copy */
+        ssize_t n = recv_eintr(r->fd, r->raw, sizeof(r->raw));
+        if (n <= 0)
+            return n;
+        r->pos = 0;
+        r->len = (size_t)n;
     }
-    for (;;) {
-        ssize_t n = recv(r->fd, buf, len, 0);
-        if (n < 0 && errno == EINTR)
-            continue;
-        return n;
-    }
+    size_t n = r->len - r->pos < len ? r->len - r->pos : len;
+    memcpy(buf, r->raw + r->pos, n);
+    r->pos += n;
+    return (ssize_t)n;
 }
 
 int http_read_full(http_reader *r, void *buf, size_t len)
@@ -44,200 +53,186 @@ int http_read_full(http_reader *r, void *buf, size_t len)
     return 0;
 }
 
-int http_send_all(int fd, const void *data, size_t len)
+int http_send_vec(int fd, struct iovec *iov, int cnt)
 {
-    const unsigned char *p = data;
-    while (len > 0) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+    while (cnt > 0) {
+        struct msghdr m = {0};
+        m.msg_iov = iov;
+        m.msg_iovlen = (size_t)cnt;
+        ssize_t n = sendmsg(fd, &m, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
             return -1;
         }
-        p += n;
-        len -= (size_t)n;
+        while (cnt > 0 && (size_t)n >= iov->iov_len) {
+            n -= (ssize_t)iov->iov_len;
+            iov++;
+            cnt--;
+        }
+        if (cnt > 0) {
+            iov->iov_base = (char *)iov->iov_base + n;
+            iov->iov_len -= (size_t)n;
+        }
     }
     return 0;
+}
+
+int http_send_all(int fd, const void *data, size_t len)
+{
+    struct iovec v = {(void *)data, len};
+    return len ? http_send_vec(fd, &v, 1) : 0;
+}
+
+int http_sendf(int fd, const char *fmt, ...)
+{
+    char out[HTTP_MAX_HEADER * 2];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out, sizeof(out), fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof(out))
+        return -1;
+    return http_send_all(fd, out, (size_t)n);
+}
+
+void http_send_status(int fd, const char *status)
+{
+    http_sendf(fd, "HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status);
 }
 
 const char *http_header_get(const http_request *req, const char *name)
 {
-    for (int i = 0; i < req->nheaders; i++) {
+    for (int i = 0; i < req->nheaders; i++)
         if (strcasecmp(req->names[i], name) == 0)
             return req->values[i];
-    }
     return NULL;
 }
 
-int http_value_has_token(const char *value, const char *token)
+/* Case-insensitive token search, e.g. "keep-alive, Upgrade". */
+static int has_token(const char *p, const char *token)
 {
     size_t tl = strlen(token);
-    const char *p = value;
     while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == ',')
-            p++;
-        const char *end = p;
-        while (*end && *end != ',')
-            end++;
-        const char *vend = end;
-        while (vend > p && (vend[-1] == ' ' || vend[-1] == '\t'))
-            vend--;
-        if ((size_t)(vend - p) == tl && strncasecmp(p, token, tl) == 0)
+        p += strspn(p, " \t,");
+        size_t n = strcspn(p, ",");
+        const char *next = p + n;
+        while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t'))
+            n--;
+        if (n == tl && strncasecmp(p, token, tl) == 0)
             return 1;
-        p = *end ? end + 1 : end;
+        p = next;
     }
     return 0;
 }
 
-static void header_value_copy(char *dst, size_t dstlen, const char *src)
+static int parse_length(const char *s, long long *out)
 {
-    while (*src == ' ' || *src == '\t')
-        src++;
-    size_t n = strlen(src);
-    while (n > 0 && (src[n - 1] == ' ' || src[n - 1] == '\t' || src[n - 1] == '\r'))
-        n--;
-    if (n >= dstlen)
-        n = dstlen - 1;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
+    size_t n = strspn(s, "0123456789");
+    if (n == 0 || n > 18 || s[n] != '\0')
+        return -1;
+    *out = atoll(s);
+    return 0;
 }
 
-static int parse_request(char *text, http_request *req)
+static int parse_request(http_request *req)
 {
-    memset(req, 0, sizeof(*req));
+    req->nheaders = 0;
     req->content_length = -1;
-    req->version13 = -1;
+    req->chunked = 0;
+    req->query = req->ws_key = req->ws_protocol = "";
 
-    char *line = text;
+    char *line = req->buf;
     char *next = strstr(line, "\r\n");
-    if (!next)
-        return -1;
     *next = '\0';
     next += 2;
 
-    /* Request line: <method> <path> HTTP/1.1 */
-    char *method_end = strchr(line, ' ');
-    if (!method_end)
+    char *path = strchr(line, ' ');
+    if (!path || path == line)
         return -1;
-    size_t mlen = (size_t)(method_end - line);
-    if (mlen == 0 || mlen >= sizeof(req->method))
+    *path++ = '\0';
+    char *ver = strchr(path, ' ');
+    if (!ver || path[0] != '/')
         return -1;
-    memcpy(req->method, line, mlen);
-    req->method[mlen] = '\0';
-
-    char *path = method_end + 1;
-    char *path_end = strchr(path, ' ');
-    if (!path_end)
-        return -1;
-    *path_end = '\0';
-    if (path[0] != '/')
-        return -1;
-
+    *ver++ = '\0';
+    req->method = line;
+    req->path = path;
+    req->keep_alive = strcmp(ver, "HTTP/1.1") == 0;
     char *q = strchr(path, '?');
     if (q) {
         *q = '\0';
-        if (strlen(q + 1) >= sizeof(req->query))
-            return -1;
-        strcpy(req->query, q + 1);
+        req->query = q + 1;
     }
-    if (strlen(path) >= sizeof(req->path))
-        return -1;
-    strcpy(req->path, path);
 
-    for (line = next; *line; ) {
-        next = strstr(line, "\r\n");
-        if (!next || next == line)
-            break;
+    int upgrade = 0, connection = 0;
+    req->version13 = 0;
+    for (line = next; (next = strstr(line, "\r\n")) && next != line; line = next) {
         *next = '\0';
         next += 2;
+        char *value = strchr(line, ':');
+        if (!value)
+            return -1;
+        *value++ = '\0';
+        value += strspn(value, " \t");
+        size_t n = strlen(value);
+        while (n > 0 && (value[n - 1] == ' ' || value[n - 1] == '\t'))
+            value[--n] = '\0';
+        /* Some values are echoed back: refuse bare CR/LF and other controls. */
+        for (size_t i = 0; i < n; i++)
+            if ((unsigned char)value[i] < 0x20 && value[i] != '\t')
+                return -1;
 
-        char *colon = strchr(line, ':');
-        if (!colon) {
-            line = next;
-            continue;
+        if (req->nheaders < HTTP_MAX_HEADERS) {
+            req->names[req->nheaders] = line;
+            req->values[req->nheaders++] = value;
         }
-        *colon = '\0';
-        const char *name = line;
-        const char *value = colon + 1;
-
-        if (req->nheaders < HTTP_MAX_HEADERS && strlen(name) < 64) {
-            int i = req->nheaders++;
-            strcpy(req->names[i], name);
-            header_value_copy(req->values[i], sizeof(req->values[i]), value);
+        if (strcasecmp(line, "Content-Length") == 0) {
+            if (parse_length(value, &req->content_length) < 0)
+                return -1;
+        } else if (strcasecmp(line, "Transfer-Encoding") == 0) {
+            req->chunked |= has_token(value, "chunked");
+        } else if (strcasecmp(line, "Upgrade") == 0) {
+            upgrade |= has_token(value, "websocket");
+        } else if (strcasecmp(line, "Connection") == 0) {
+            connection |= has_token(value, "upgrade");
+            if (has_token(value, "close"))
+                req->keep_alive = 0;
+        } else if (strcasecmp(line, "Sec-WebSocket-Key") == 0) {
+            req->ws_key = value;
+        } else if (strcasecmp(line, "Sec-WebSocket-Protocol") == 0) {
+            req->ws_protocol = value;
+        } else if (strcasecmp(line, "Sec-WebSocket-Version") == 0) {
+            req->version13 = strcmp(value, "13") == 0;
         }
-
-        if (strcasecmp(name, "Content-Length") == 0) {
-            char v[32];
-            header_value_copy(v, sizeof(v), value);
-            req->content_length = strtoll(v, NULL, 10);
-        } else if (strcasecmp(name, "Transfer-Encoding") == 0) {
-            if (http_value_has_token(value, "chunked"))
-                req->chunked = 1;
-        } else if (strcasecmp(name, "Upgrade") == 0) {
-            if (http_value_has_token(value, "websocket"))
-                req->has_upgrade = 1;
-        } else if (strcasecmp(name, "Connection") == 0) {
-            if (http_value_has_token(value, "upgrade"))
-                req->has_connection = 1;
-        } else if (strcasecmp(name, "Sec-WebSocket-Key") == 0) {
-            header_value_copy(req->ws_key, sizeof(req->ws_key), value);
-        } else if (strcasecmp(name, "Sec-WebSocket-Protocol") == 0) {
-            header_value_copy(req->ws_protocol, sizeof(req->ws_protocol), value);
-        } else if (strcasecmp(name, "Sec-WebSocket-Version") == 0) {
-            char v[32];
-            header_value_copy(v, sizeof(v), value);
-            req->version13 = strcmp(v, "13") == 0 ? 1 : 0;
-        }
-        line = next;
     }
-
-    req->is_websocket = req->has_upgrade && req->has_connection && req->ws_key[0] != '\0';
+    req->is_websocket = upgrade && connection && req->ws_key[0] != '\0';
     return 0;
 }
 
-int http_read_request(http_reader *r, http_request *req, char *err, size_t errlen)
+int http_read_request(http_reader *r, http_request *req, const char **err)
 {
-    static char buf[HTTP_MAX_HEADER + 1];
     size_t used = 0;
-    char *header_end = NULL;
-
     for (;;) {
+        /* Byte-wise from the buffer so body/pipelined bytes stay in the reader. */
         if (used == HTTP_MAX_HEADER) {
-            snprintf(err, errlen, "HTTP header too large");
+            *err = "HTTP header too large";
             return -1;
         }
-        ssize_t n = recv(r->fd, buf + used, HTTP_MAX_HEADER - used, 0);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            snprintf(err, errlen, "recv failed: %s", strerror(errno));
+        if (http_read_some(r, req->buf + used, 1) != 1) {
+            *err = "connection closed or timed out during request";
+            return used ? -1 : 1;
+        }
+        if (req->buf[used] == '\0') {
+            *err = "NUL byte in request";
             return -1;
         }
-        if (n == 0) {
-            snprintf(err, errlen, "connection closed during handshake");
-            return -1;
-        }
-        used += (size_t)n;
-        buf[used] = '\0';
-        header_end = strstr(buf, "\r\n\r\n");
-        if (header_end)
+        used++;
+        if (used >= 4 && memcmp(req->buf + used - 4, "\r\n\r\n", 4) == 0)
             break;
     }
-
-    size_t header_len = (size_t)(header_end - buf) + 4;
-    size_t leftover = used - header_len;
-    if (leftover > 0) {
-        if (leftover > sizeof(r->raw)) {
-            snprintf(err, errlen, "too many bytes after HTTP header");
-            return -1;
-        }
-        memcpy(r->raw, header_end + 4, leftover);
-        r->raw_len = leftover;
-    }
-    buf[header_len] = '\0';
-
-    if (parse_request(buf, req) < 0) {
-        snprintf(err, errlen, "malformed HTTP request");
+    req->buf[used] = '\0';
+    if (parse_request(req) < 0) {
+        *err = "malformed HTTP request";
         return -1;
     }
     return 0;

@@ -40,16 +40,14 @@ int vless_uuid_parse(const char *str, uint8_t out[16])
     return byte == 16 ? 0 : -1;
 }
 
-static int read_byte(xstream *st, uint8_t *out)
-{
-    return xstream_read_full(st, out, 1);
-}
+#define READ(p, n) xstream_read_full(st, (p), (n), deadline)
 
 int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
                        vless_request *out, char *err, size_t errlen)
 {
+    const long long deadline = mono_ms() + VLESS_HEADER_TIMEOUT_MS;
     uint8_t version;
-    if (read_byte(st, &version) < 0) {
+    if (READ(&version, 1) < 0) {
         snprintf(err, errlen, "read version failed");
         return -1;
     }
@@ -58,7 +56,7 @@ int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
         return -1;
     }
 
-    if (xstream_read_full(st, out->uuid, 16) < 0) {
+    if (READ(out->uuid, 16) < 0) {
         snprintf(err, errlen, "read UUID failed");
         return -1;
     }
@@ -71,32 +69,26 @@ int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
         }
     }
     if (!known) {
-        char u[37];
-        snprintf(u, sizeof(u),
-                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                 out->uuid[0], out->uuid[1], out->uuid[2], out->uuid[3], out->uuid[4], out->uuid[5],
-                 out->uuid[6], out->uuid[7], out->uuid[8], out->uuid[9], out->uuid[10], out->uuid[11],
-                 out->uuid[12], out->uuid[13], out->uuid[14], out->uuid[15]);
-        snprintf(err, errlen, "unknown user id %s", u);
+        snprintf(err, errlen, "unknown user id");
         return -1;
     }
 
     /* Header addons: 1-byte length followed by that many bytes (protobuf).
      * Only the plain (length 0) form has an unencrypted body; skip whatever is present. */
     uint8_t addons_len;
-    if (read_byte(st, &addons_len) < 0) {
+    if (READ(&addons_len, 1) < 0) {
         snprintf(err, errlen, "read addons length failed");
         return -1;
     }
     if (addons_len > 0) {
         unsigned char scratch[256];
-        if (xstream_read_full(st, scratch, addons_len) < 0) {
+        if (READ(scratch, addons_len) < 0) {
             snprintf(err, errlen, "read addons failed");
             return -1;
         }
     }
 
-    if (read_byte(st, &out->command) < 0) {
+    if (READ(&out->command, 1) < 0) {
         snprintf(err, errlen, "read command failed");
         return -1;
     }
@@ -106,13 +98,13 @@ int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
     }
 
     unsigned char port_bytes[2];
-    if (xstream_read_full(st, port_bytes, 2) < 0) {
+    if (READ(port_bytes, 2) < 0) {
         snprintf(err, errlen, "read port failed");
         return -1;
     }
     out->port = (uint16_t)((port_bytes[0] << 8) | port_bytes[1]);
 
-    if (read_byte(st, &out->addr_type) < 0) {
+    if (READ(&out->addr_type, 1) < 0) {
         snprintf(err, errlen, "read address type failed");
         return -1;
     }
@@ -120,7 +112,7 @@ int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
     switch (out->addr_type) {
     case VLESS_ATYPE_IPV4: {
         unsigned char addr[4];
-        if (xstream_read_full(st, addr, 4) < 0) {
+        if (READ(addr, 4) < 0) {
             snprintf(err, errlen, "read IPv4 address failed");
             return -1;
         }
@@ -132,20 +124,28 @@ int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
     }
     case VLESS_ATYPE_DOMAIN: {
         uint8_t dlen;
-        if (read_byte(st, &dlen) < 0 || dlen == 0) {
+        if (READ(&dlen, 1) < 0 || dlen == 0) {
             snprintf(err, errlen, "read domain length failed");
             return -1;
         }
-        if (xstream_read_full(st, out->address, dlen) < 0) {
+        if (READ(out->address, dlen) < 0) {
             snprintf(err, errlen, "read domain failed");
             return -1;
         }
         out->address[dlen] = '\0';
+        for (int i = 0; i < dlen; i++) {
+            /* No NUL (name truncation) or control bytes (log injection). */
+            unsigned char c = (unsigned char)out->address[i];
+            if (c <= 0x20 || c == 0x7f) {
+                snprintf(err, errlen, "invalid domain");
+                return -1;
+            }
+        }
         break;
     }
     case VLESS_ATYPE_IPV6: {
         unsigned char addr[16];
-        if (xstream_read_full(st, addr, 16) < 0) {
+        if (READ(addr, 16) < 0) {
             snprintf(err, errlen, "read IPv6 address failed");
             return -1;
         }
@@ -163,8 +163,8 @@ int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
     return 0;
 }
 
-void vless_write_response(xstream *st)
+int vless_write_response(xstream *st)
 {
     const uint8_t header[2] = {VLESS_VERSION, 0};
-    xstream_write(st, header, sizeof(header));
+    return st->write(st, header, sizeof(header));
 }

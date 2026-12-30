@@ -3,55 +3,45 @@
 
 #include <stddef.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 #define HTTP_MAX_HEADER 16384
-#define HTTP_MAX_HEADERS 32
+#define HTTP_MAX_HEADERS 96
 
-/* Buffered reader over a socket; bytes past the current parser position are
- * kept so body bytes that arrived with the request head are not lost. */
+/* Buffered socket reader; unread bytes survive across requests (keep-alive). */
 typedef struct {
     int fd;
-    /* Body bytes that arrived with the request head. http_read_request never
-     * reads more than HTTP_MAX_HEADER bytes, so this always holds the leftover. */
+    size_t pos, len;
     unsigned char raw[HTTP_MAX_HEADER];
-    size_t raw_len;
 } http_reader;
 
 void http_reader_init(http_reader *r, int fd);
+static inline size_t http_buffered(const http_reader *r) { return r->len - r->pos; }
 ssize_t http_read_some(http_reader *r, void *buf, size_t len);
 int http_read_full(http_reader *r, void *buf, size_t len);
 
+/* All strings point into buf, so nothing is truncated and nothing is shared. */
 typedef struct {
-    char method[16];
-    char path[1024];  /* path without query string */
-    char query[2048]; /* raw query string, without '?' */
-
-    char names[HTTP_MAX_HEADERS][64];
-    char values[HTTP_MAX_HEADERS][2048];
+    char buf[HTTP_MAX_HEADER + 1];
+    const char *method, *path, *query;
+    const char *names[HTTP_MAX_HEADERS], *values[HTTP_MAX_HEADERS];
     int nheaders;
-
     long long content_length; /* -1 when absent */
-    int chunked;              /* Transfer-Encoding: chunked */
-
-    /* Derived WebSocket upgrade fields */
+    int chunked;
+    int keep_alive;
     int is_websocket;
-    int has_upgrade;
-    int has_connection;
-    int version13; /* 1 = 13, 0 = other, -1 = absent */
-    char ws_key[256];
-    char ws_protocol[2048];
+    int version13;
+    const char *ws_key, *ws_protocol; /* "" when absent */
 } http_request;
 
-/* Reads and parses one HTTP request head. Leaves body bytes in the reader.
- * Returns 0 on success, -1 on error (err receives a message). */
-int http_read_request(http_reader *r, http_request *req, char *err, size_t errlen);
+/* 0 ok, 1 peer closed / timed out before sending anything, -1 bad request. */
+int http_read_request(http_reader *r, http_request *req, const char **err);
 
 const char *http_header_get(const http_request *req, const char *name);
-
-/* send() loop that handles EINTR and uses MSG_NOSIGNAL. Returns 0 on success. */
 int http_send_all(int fd, const void *data, size_t len);
-
-/* Case-insensitive token search in a header value (e.g. "keep-alive, Upgrade"). */
-int http_value_has_token(const char *value, const char *token);
+int http_send_vec(int fd, struct iovec *iov, int cnt); /* modifies iov */
+/* printf-style send; fails (sends nothing) instead of truncating. */
+int http_sendf(int fd, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void http_send_status(int fd, const char *status);
 
 #endif

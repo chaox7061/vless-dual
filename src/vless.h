@@ -7,6 +7,7 @@
 #include "stream.h"
 
 /* Wire values, from Xray-core common/protocol/headers.go and payload.go. */
+#define VLESS_HEADER_TIMEOUT_MS 30000
 #define VLESS_VERSION 0x00
 #define VLESS_CMD_TCP 0x01
 #define VLESS_CMD_UDP 0x02
@@ -31,7 +32,7 @@ int vless_read_request(xstream *st, const uint8_t *uuids, size_t nuuids,
                        vless_request *out, char *err, size_t errlen);
 
 /* Writes the 2-byte response header (version + zero addons length). */
-void vless_write_response(xstream *st);
+int vless_write_response(xstream *st);
 
 /* Parses a canonical UUID string (8-4-4-4-12 hex) into 16 bytes. Returns 0 on success. */
 int vless_uuid_parse(const char *str, uint8_t out[16]);

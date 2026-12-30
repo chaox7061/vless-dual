@@ -25,21 +25,14 @@
 void ws_conn_init(ws_conn *w, http_reader *hr)
 {
     memset(w, 0, sizeof(*w));
-    w->fd = hr->fd;
-    w->hr = *hr;
+    w->hr = hr;
 }
 
 void ws_conn_destroy(ws_conn *w)
 {
     free(w->early);
-    free(w->frame);
     w->early = NULL;
-    w->frame = NULL;
 }
-
-/* ------------------------------------------------------------------ */
-/* Handshake (request already parsed by http_read_request)             */
-/* ------------------------------------------------------------------ */
 
 static void websocket_accept(const char *key, char out[29])
 {
@@ -52,99 +45,72 @@ static void websocket_accept(const char *key, char out[29])
     base64_encode(digest, sizeof(digest), out);
 }
 
-int ws_server_handshake(ws_conn *w, const http_request *req, const char *expect_path,
-                        char *err, size_t errlen)
+int ws_server_handshake(ws_conn *w, const http_request *req, const char *path,
+                        const char **err)
 {
-    const char *http_err = NULL;
-    char status[64] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-    if (!req->has_upgrade || !req->has_connection || req->ws_key[0] == '\0') {
-        http_err = "not a WebSocket upgrade request";
-    } else if (req->version13 == 0) {
-        http_err = "unsupported WebSocket version";
-        strcpy(status, "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\n\r\n");
-    } else if (expect_path) {
-        if (strcmp(req->path, expect_path) != 0) {
-            http_err = "unknown path";
-            strcpy(status, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-        }
+    const char *status = NULL;
+    if (strcmp(req->method, "GET") != 0) {
+        *err = "upgrade must use GET";
+        status = "400 Bad Request";
+    } else if (!req->version13) {
+        *err = "unsupported WebSocket version";
+        status = "426 Upgrade Required";
+    } else if (strcmp(req->path, path) != 0) {
+        *err = "unknown path";
+        status = "404 Not Found";
     }
-    if (http_err) {
-        snprintf(err, errlen, "%s", http_err);
-        http_send_all(w->fd, status, strlen(status));
+    if (status) {
+        http_send_status(w->hr->fd, status);
         return -1;
+    }
+
+    /* Early data is decoded before the 101 so bad input is simply refused.
+     * A value that is not base64 is treated as an ordinary subprotocol. */
+    size_t plen = strlen(req->ws_protocol);
+    if (plen) {
+        w->early = malloc(plen + 3);
+        if (!w->early) {
+            *err = "out of memory";
+            return -1;
+        }
+        int n = base64_decode(req->ws_protocol, plen, w->early, plen + 3);
+        w->early_len = n > 0 ? (size_t)n : 0;
     }
 
     char accept[29];
     websocket_accept(req->ws_key, accept);
-
-    char response[512];
-    int n = snprintf(response, sizeof(response),
-                     "HTTP/1.1 101 Switching Protocols\r\n"
-                     "Upgrade: websocket\r\n"
-                     "Connection: Upgrade\r\n"
-                     "Sec-WebSocket-Accept: %s\r\n"
-                     "\r\n",
-                     accept);
-    if (http_send_all(w->fd, response, (size_t)n) < 0) {
-        snprintf(err, errlen, "failed to send handshake response");
+    /* Echo the protocol like Xray-core does; strict clients/CDNs expect it. */
+    if (http_sendf(w->hr->fd,
+                   "HTTP/1.1 101 Switching Protocols\r\n"
+                   "Upgrade: websocket\r\n"
+                   "Connection: Upgrade\r\n"
+                   "Sec-WebSocket-Accept: %s\r\n%s%s%s\r\n",
+                   accept, plen ? "Sec-WebSocket-Protocol: " : "",
+                   req->ws_protocol, plen ? "\r\n" : "") < 0) {
+        *err = "failed to send handshake response";
         return -1;
-    }
-
-    /* Early data: base64 payload carried in Sec-WebSocket-Protocol. */
-    if (req->ws_protocol[0] != '\0') {
-        size_t cap = strlen(req->ws_protocol) / 4 * 3 + 3;
-        unsigned char *early = malloc(cap ? cap : 1);
-        if (!early) {
-            snprintf(err, errlen, "out of memory");
-            return -1;
-        }
-        int dlen = base64_decode(req->ws_protocol, strlen(req->ws_protocol), early, cap);
-        if (dlen < 0) {
-            free(early);
-            snprintf(err, errlen, "invalid early data encoding");
-            return -1;
-        }
-        w->early = early;
-        w->early_len = (size_t)dlen;
-        w->early_pos = 0;
     }
     return 0;
 }
-
-/* ------------------------------------------------------------------ */
-/* Frame layer                                                         */
-/* ------------------------------------------------------------------ */
 
 static int send_frame(ws_conn *w, unsigned opcode, const void *data, size_t len)
 {
-    unsigned char header[14];
-    size_t hlen = 0;
-
-    header[hlen++] = (unsigned char)(0x80 | opcode);
+    unsigned char h[10];
+    size_t n = 0;
+    h[n++] = (unsigned char)(0x80 | opcode);
     if (len < 126) {
-        header[hlen++] = (unsigned char)len;
+        h[n++] = (unsigned char)len;
     } else if (len <= 0xFFFF) {
-        header[hlen++] = 126;
-        header[hlen++] = (unsigned char)(len >> 8);
-        header[hlen++] = (unsigned char)len;
+        h[n++] = 126;
+        h[n++] = (unsigned char)(len >> 8);
+        h[n++] = (unsigned char)len;
     } else {
-        header[hlen++] = 127;
+        h[n++] = 127;
         for (int i = 7; i >= 0; i--)
-            header[hlen++] = (unsigned char)((uint64_t)len >> (i * 8));
+            h[n++] = (unsigned char)((uint64_t)len >> (i * 8));
     }
-
-    if (http_send_all(w->fd, header, hlen) < 0)
-        return -1;
-    if (len > 0 && http_send_all(w->fd, data, len) < 0)
-        return -1;
-    return 0;
-}
-
-int ws_write_frame(ws_conn *w, const void *data, size_t len)
-{
-    if (w->dead)
-        return -1;
-    return send_frame(w, OP_BINARY, data, len);
+    struct iovec v[2] = {{h, n}, {(void *)data, len}};
+    return http_send_vec(w->hr->fd, v, len ? 2 : 1);
 }
 
 int ws_send_close(ws_conn *w, unsigned short code)
@@ -152,8 +118,8 @@ int ws_send_close(ws_conn *w, unsigned short code)
     if (w->close_sent)
         return 0;
     w->close_sent = 1;
-    unsigned char payload[2] = {(unsigned char)(code >> 8), (unsigned char)code};
-    return send_frame(w, OP_CLOSE, payload, sizeof(payload));
+    unsigned char p[2] = {(unsigned char)(code >> 8), (unsigned char)code};
+    return send_frame(w, OP_CLOSE, p, sizeof(p));
 }
 
 static int protocol_error(ws_conn *w)
@@ -163,156 +129,111 @@ static int protocol_error(ws_conn *w)
     return -1;
 }
 
-/* Read the next frame from the socket. On data frames the payload is stored in
- * w->frame and 1 is returned. Returns 0 on close, -1 on error. */
+static void unmask(ws_conn *w, unsigned char *p, size_t n)
+{
+    unsigned char k[8];
+    for (int i = 0; i < 8; i++)
+        k[i] = w->mask[(w->mask_pos + i) & 3];
+    uint64_t key, v;
+    memcpy(&key, k, 8);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        memcpy(&v, p + i, 8);
+        v ^= key;
+        memcpy(p + i, &v, 8);
+    }
+    for (; i < n; i++)
+        p[i] ^= k[i & 7];
+    w->mask_pos = (w->mask_pos + n) & 3;
+}
+
+/* Reads one frame header; control frames are consumed entirely.
+ * 1 = handled, 0 = close, -1 = error. */
 static int next_frame(ws_conn *w)
 {
-    for (;;) {
-        unsigned char h[2];
-        if (http_read_full(&w->hr, h, 2) < 0)
+    unsigned char h[2], e[8];
+    if (http_read_full(w->hr, h, 2) < 0)
+        return -1;
+    unsigned opcode = h[0] & 0x0F;
+    uint64_t len = h[1] & 0x7F;
+    if (h[0] & 0x70)
+        return protocol_error(w);
+    if (len >= 126) {
+        int bytes = len == 126 ? 2 : 8;
+        if (http_read_full(w->hr, e, (size_t)bytes) < 0)
             return -1;
-
-        int fin = (h[0] & 0x80) != 0;
-        unsigned opcode = h[0] & 0x0F;
-        int masked = (h[1] & 0x80) != 0;
-        uint64_t len = h[1] & 0x7F;
-
-        if ((h[0] & 0x70) != 0)
-            return protocol_error(w); /* RSV bits */
-
-        if (len == 126) {
-            unsigned char e[2];
-            if (http_read_full(&w->hr, e, 2) < 0)
-                return -1;
-            len = ((uint64_t)e[0] << 8) | e[1];
-        } else if (len == 127) {
-            unsigned char e[8];
-            if (http_read_full(&w->hr, e, 8) < 0)
-                return -1;
-            len = 0;
-            for (int i = 0; i < 8; i++)
-                len = (len << 8) | e[i];
-            if (len >> 63)
-                return protocol_error(w);
-        }
-
-        int control = (opcode & 0x8) != 0;
-        if (control && (!fin || len > 125))
-            return protocol_error(w);
-        if (!masked)
-            return protocol_error(w); /* client frames must be masked */
-        if (len > WS_MAX_FRAME)
-            return protocol_error(w);
-
-        unsigned char mask[4];
-        if (http_read_full(&w->hr, mask, 4) < 0)
-            return -1;
-
-        unsigned char *payload = malloc(len ? (size_t)len : 1);
-        if (!payload)
-            return -1;
-        if (len > 0 && http_read_full(&w->hr, payload, (size_t)len) < 0) {
-            free(payload);
-            return -1;
-        }
-        for (uint64_t i = 0; i < len; i++)
-            payload[i] ^= mask[i % 4];
-
-        switch (opcode) {
-        case OP_CLOSE:
-            free(payload);
-            ws_send_close(w, 1000);
-            return 0;
-        case OP_PING:
-            if (send_frame(w, OP_PONG, payload, (size_t)len) < 0) {
-                free(payload);
-                return -1;
-            }
-            free(payload);
-            continue;
-        case OP_PONG:
-            free(payload);
-            continue;
-        case OP_CONT:
-        case OP_TEXT:
-        case OP_BINARY:
-            free(w->frame);
-            w->frame = payload;
-            w->frame_len = (size_t)len;
-            w->frame_pos = 0;
-            return 1;
-        default:
-            free(payload);
-            return protocol_error(w);
-        }
+        len = 0;
+        for (int i = 0; i < bytes; i++)
+            len = (len << 8) | e[i];
     }
+    int control = opcode & 0x8;
+    if ((control && (!(h[0] & 0x80) || len > 125)) || !(h[1] & 0x80) || len > WS_MAX_FRAME)
+        return protocol_error(w);
+    if (http_read_full(w->hr, w->mask, 4) < 0)
+        return -1;
+    w->mask_pos = 0;
+
+    if (!control) {
+        if (opcode > OP_BINARY)
+            return protocol_error(w);
+        w->left = len;
+        return 1;
+    }
+    unsigned char p[125];
+    if (len && http_read_full(w->hr, p, (size_t)len) < 0)
+        return -1;
+    unmask(w, p, (size_t)len);
+    if (opcode == OP_CLOSE) {
+        ws_send_close(w, 1000);
+        return 0;
+    }
+    if (opcode == OP_PING)
+        return send_frame(w, OP_PONG, p, (size_t)len) < 0 ? -1 : 1;
+    return opcode == OP_PONG ? 1 : protocol_error(w);
 }
 
-int ws_pending(const ws_conn *w)
+static ssize_t ws_s_read(xstream *st, void *buf, size_t len)
 {
-    return (w->early_pos < w->early_len) || (w->frame_pos < w->frame_len) || w->hr.raw_len > 0;
-}
-
-ssize_t ws_read(ws_conn *w, void *buf, size_t len)
-{
+    ws_conn *w = st->ctx;
     if (w->dead)
         return -1;
-
     if (w->early_pos < w->early_len) {
-        size_t avail = w->early_len - w->early_pos;
-        size_t n = avail < len ? avail : len;
+        size_t n = w->early_len - w->early_pos;
+        if (n > len)
+            n = len;
         memcpy(buf, w->early + w->early_pos, n);
         w->early_pos += n;
         return (ssize_t)n;
     }
-
-    if (w->frame_pos >= w->frame_len) {
-        free(w->frame);
-        w->frame = NULL;
-        w->frame_len = 0;
-        w->frame_pos = 0;
+    if (w->left == 0) {
         int r = next_frame(w);
         if (r <= 0)
-            return r == 0 ? 0 : -1;
+            return r;
+        /* Never block here after a ping/pong: that would stall the downlink. */
+        if (w->left == 0 || !http_buffered(w->hr))
+            return XS_AGAIN;
     }
-
-    size_t avail = w->frame_len - w->frame_pos;
-    size_t n = avail < len ? avail : len;
-    memcpy(buf, w->frame + w->frame_pos, n);
-    w->frame_pos += n;
-    return (ssize_t)n;
-}
-
-int ws_read_full(ws_conn *w, void *buf, size_t len)
-{
-    unsigned char *p = buf;
-    while (len > 0) {
-        ssize_t n = ws_read(w, p, len);
-        if (n <= 0)
-            return -1;
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* xstream adapter                                                     */
-/* ------------------------------------------------------------------ */
-
-static ssize_t ws_s_read(xstream *st, void *buf, size_t len)
-{
-    return ws_read(st->ctx, buf, len);
+    size_t want = w->left < len ? (size_t)w->left : len;
+    ssize_t n = http_read_some(w->hr, buf, want);
+    if (n <= 0)
+        return -1;
+    unmask(w, buf, (size_t)n);
+    w->left -= (uint64_t)n;
+    return n;
 }
 
 static int ws_s_pending(xstream *st)
 {
-    return ws_pending(st->ctx);
+    ws_conn *w = st->ctx;
+    return w->early_pos < w->early_len || http_buffered(w->hr) > 0;
 }
 
 static int ws_s_write(xstream *st, const void *data, size_t len)
 {
-    return ws_write_frame(st->ctx, data, len);
+    ws_conn *w = st->ctx;
+    if (w->dead || w->close_sent) /* no data frames after close */
+        return -1;
+    return send_frame(w, OP_BINARY, data, len);
 }
 
 static void ws_s_shutdown(xstream *st)
@@ -322,8 +243,7 @@ static void ws_s_shutdown(xstream *st)
 
 void ws_stream_init(xstream *st, ws_conn *w)
 {
-    st->fd = w->fd;
-    st->wait_fd = w->fd;
+    st->fd = st->wait_fd = w->hr->fd;
     st->ctx = w;
     st->read = ws_s_read;
     st->pending = ws_s_pending;
